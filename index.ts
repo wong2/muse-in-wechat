@@ -340,33 +340,56 @@ async function run() {
   let active = false;
   let wechatId: string | undefined;   // 仅支持一个微信会话
   let bot!: ReturnType<typeof start>;
+  let retryAttempt = 0;
+  let subscribedAt = 0;
+  const connectionLog = (message: string) => console.log(`[${new Date().toISOString()}] Muse ${message}`);
 
   const connect = async () => {
+    // 每轮都重新获取 VM 和 bearer，连接生命周期参照官方 Linux Service.run。
     const c = await MuseClient.connect({
       credentials: await loadCredentials(),
       onCredentials: (credentials) => saveCredentials(credentials),
       onWarning: console.warn,
     });
+    // 建连期间也可能收到退出信号；先保存连接，以便关闭未完成的订阅。
+    client = c;
     try {
+      shutdown.signal.throwIfAborted();
       const events = await c.subscribe({ sessionId, signal: shutdown.signal });
-      if (shutdown.signal.aborted) {
-        events.close();
-        c.close();
-        return;
-      }
       subscription = events;
-      client = c;
+      shutdown.signal.throwIfAborted();
+      subscribedAt = performance.now();
     } catch (error) {
-      c.close();
+      disconnect();
       throw error;
     }
   };
   const disconnect = () => {
     widgets.reset();
+    replies.resetStream();
     subscription?.close();
-    client?.close();
     subscription = undefined;
+    client?.close();
     client = undefined;
+  };
+  const restore = async () => {
+    while (!shutdown.signal.aborted) {
+      try {
+        if (retryAttempt > 0) {
+          // 官方 service.py 的 Backoff：2、4、8、16、32、60 秒，封顶后持续重试。
+          const waitMs = Math.min(2000 * 2 ** Math.min(retryAttempt - 1, 5), 60_000);
+          connectionLog(`连接将在 ${waitMs / 1000} 秒后重试（第 ${retryAttempt} 次）。`);
+          await delay(waitMs, undefined, { signal: shutdown.signal });
+        }
+        await connect();
+        connectionLog("连接成功，已开始接收回复。");
+        return;
+      } catch (error) {
+        if (shutdown.signal.aborted) return;
+        retryAttempt++;
+        connectionLog(`连接失败：${errorMessage(error)}`);
+      }
+    }
   };
 
   const agent: Agent = {
@@ -382,7 +405,7 @@ async function run() {
         "直接发送文字或图片即可和 Muse 对话，可附带说明；过大的图片会自动压缩。选项列表可回复数字选择，会发送对应选项文字。收到消息后，同步所选 Muse 会话中的全部新回复（包括其他客户端触发的回复）。重启会保留 Muse 的会话上下文。" };
       if (shutdown.signal.aborted) return {};
       const c = client;
-      if (!c) return { text: "Muse 正在重新连接，消息尚未发送，请稍后再试。" };
+      if (!c || !subscription) return { text: "Muse 正在恢复连接或订阅，消息尚未发送，请稍后再试。" };
       let message = text;
       let images: ImageAttachment[] | undefined;
       if (media) {
@@ -394,6 +417,10 @@ async function run() {
         if ("error" in input) return { text: input.error };
         message = input.text;
       }
+      // 图片读取、转换期间可能发生断流；订阅恢复前不接受新的请求。
+      if (shutdown.signal.aborted) return {};
+      if (c !== client || !subscription)
+        return { text: "Muse 正在恢复连接或订阅，消息尚未发送，请稍后再试。" };
       active = true; // 回复可能先于发送确认到达。
       try {
         await c.sendMessage(message, { images, sessionId, signal: shutdown.signal });
@@ -412,7 +439,8 @@ async function run() {
     },
   };
 
-  await connect();
+  shutdown.signal.addEventListener("abort", () => disconnect(), { once: true });
+  await restore();
   if (shutdown.signal.aborted) return;
   const watching = (async () => {
     while (!shutdown.signal.aborted) {
@@ -428,6 +456,8 @@ async function run() {
               eventLog = undefined;
             }
           }
+          if (event.event === "service.notice" && event.payload.code === 1012)
+            connectionLog("服务端正在更新重启；订阅中断后将自动恢复。");
           widgets.observe(event);
           const text = presentations.take(event) ?? replies.take(event);
           if (!text || !active) continue;
@@ -447,27 +477,19 @@ async function run() {
         }
       } catch (error) {
         if (shutdown.signal.aborted) return;
-        console.error("Muse 订阅中断：", errorMessage(error));
+        connectionLog(`订阅中断：${errorMessage(error)}`);
       }
       if (shutdown.signal.aborted) return;
+      // 官方服务以控制连接为边界；本桥接以长驻订阅为可用性边界。
+      // 与其 HEALTHY_SESSION_S 一致，稳定至少 30 秒后才重置退避。
+      if (performance.now() - subscribedAt >= 30_000) retryAttempt = 0;
+      retryAttempt++;
       disconnect();
-      replies.resetStream();
-      console.log("Muse 连接中断，正在重连；中断期间的回复可能需要在 Muse 查看。");
-      for (let attempt = 0; !shutdown.signal.aborted; attempt++) {
-        try {
-          await delay(Math.min(1000 * 2 ** Math.min(attempt, 5), 30_000), undefined,
-            { signal: shutdown.signal });
-          await connect();
-          break;
-        } catch (error) {
-          if (shutdown.signal.aborted) return;
-          console.error("Muse 重连失败：", errorMessage(error));
-        }
-      }
+      connectionLog("订阅已结束，正在重建连接；中断期间的回复可能需要在 Muse 查看。");
+      await restore();
     }
   })();
   watching.catch(() => {}); // 立即处理拒绝；退出时仍会等待订阅结束。
-  shutdown.signal.addEventListener("abort", disconnect, { once: true });
   try {
     bot = start(agent, { abortSignal: shutdown.signal, outputFormat: "markdown" });
     console.log("已启动。请在微信 Clawbot 发送文字；Ctrl+C 退出。");

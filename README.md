@@ -13,6 +13,10 @@ bun start
 
 `bun start` 会依次检查 Muse 和微信的绑定，未绑定时引导完成，然后启动。按 `Ctrl+C` 退出。
 
+连接恢复参照[官方 Linux SDK 的服务循环](https://github.com/facebookincubator/muse-gadget-sdk/blob/463bd2a05380fea4211b0099ad0f70933c108b20/linux/src/musegadget/service.py#L104-L153)：每轮重新获取 VM 凭据并新建连接，失败后按 2、4、8、16、32、60 秒退避，之后保持 60 秒，首次连接失败也会重试。官方服务以设备控制连接为边界；本桥接以长驻聊天订阅为可用性边界，订阅出错或结束时关闭旧连接，稳定至少 30 秒才重置退避。凭据刷新仍由 `muse-client` 处理，没有移植官方的完整鉴权生命周期。
+
+终端会记录带时间的失败、等待和恢复成功日志，也会显示 Muse 的服务更新重启通知。恢复期间新的消息会提示尚未发送，已发送的消息不会自动重发；中断期间的回复可能需要在 Muse App 查看。重试策略无法保证消除服务端持续返回的 502。
+
 首次 Muse 配对需要 macOS、蓝牙权限和 Xcode Command Line Tools：
 
 1. 在 https://gadgets.muse.ai/settings/sdk-tokens 获取 SDK Token，按提示粘贴（或通过 `MUSE_SDK_TOKEN` 环境变量提供）。
