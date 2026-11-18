@@ -6,7 +6,7 @@
       "name": "muse-in-wechat",
       "dependencies": {
         "muse-client": "0.4.0",
-        "weixin-agent-sdk": "0.6.0",
+        "weixin-agent-sdk": "0.7.0",
       },
       "devDependencies": {
         "@types/bun": "^1.4.4",
@@ -71,7 +71,7 @@
 
     "undici-types": ["undici-types@8.9.0", "", {}, "sha512-KTDyRTYX8sWmKXAikPHHSyc63CRPETMctyjKFupcC6OBLXT3xsN0e9aF7m+mIXutFWpUXuedtowG7iLOzp0kQg=="],
 
-    "weixin-agent-sdk": ["weixin-agent-sdk@0.6.0", "", { "dependencies": { "qrcode-terminal": "0.12.0" } }, "sha512-TYUZdFoZicwdwkGBCXib5YXKQLOY+X7MkkzjnDvTs7zXiCUcV86Ga1jHigzGV2CaOMaAvQvgdCPNqmq99t8jrg=="],
+    "weixin-agent-sdk": ["weixin-agent-sdk@0.7.0", "", { "dependencies": { "qrcode-terminal": "0.12.0" } }, "sha512-mshKvUCOQOK2T3BIkJ4m7+fFebd0WSEqpg86wrQp7sh8GQPH3RpFLLWiorxEmUbIWO0g29TNU7ZaHejnAoEetw=="],
 
     "ws": ["ws@8.22.0", "", { "peerDependencies": { "bufferutil": "^4.0.1", "utf-8-validate": ">=5.0.2" }, "optionalPeers": ["bufferutil", "utf-8-validate"] }, "sha512-Ydggc987+RO0AnWtZ/7Wq9FtNvcrL1b/RO0ud9mWjUPgDrsAAwQSF51sm2hm1XofbU/4jkpGEsLFsZZxU+1DOg=="],
   }

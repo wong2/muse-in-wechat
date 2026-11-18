@@ -11,7 +11,7 @@
   },
   "dependencies": {
     "muse-client": "0.4.0",
-    "weixin-agent-sdk": "0.6.0"
+    "weixin-agent-sdk": "0.7.0"
   },
   "scripts": {
     "start": "bun index.ts",

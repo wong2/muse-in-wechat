@@ -198,6 +198,70 @@ class SessionReplies {
   }
 }
 
+// 异步订阅收到回复之前保持 SDK typing；不阻塞 chat，后续微信消息仍可进入。
+class ReplyTyping {
+  private pending = new Set<() => void>();
+  private idleTimer: ReturnType<typeof setTimeout> | undefined;
+
+  private log(message: string) {
+    if (process.env.MUSE_DEBUG === "1") console.log(`[${new Date().toISOString()}] typing ${message}`);
+  }
+
+  begin() {
+    let resolve!: () => void;
+    const until = new Promise<void>((done) => { resolve = done; });
+    const finish = () => {
+      if (!this.pending.delete(finish)) return;
+      resolve();
+      if (!this.pending.size) {
+        clearTimeout(this.idleTimer);
+        this.idleTimer = undefined;
+        this.log("停止");
+      }
+    };
+    this.pending.add(finish);
+    this.touch();
+    this.log(`等待 Muse 回复（${this.pending.size} 条请求）`);
+    return { until, finish };
+  }
+
+  // 回复发送期间收到的新请求不属于这次回复，不能被旧回复取消 typing。
+  capture() {
+    const waiting = [...this.pending];
+    return () => { for (const finish of waiting) finish(); };
+  }
+
+  stop(reason: string) {
+    if (this.pending.size) this.log(reason);
+    this.capture()();
+  }
+
+  private touch() {
+    if (!this.pending.size) return;
+    clearTimeout(this.idleTimer);
+    this.idleTimer = setTimeout(() => {
+      console.warn("Muse 已连续 10 分钟没有回复活动，停止微信输入中状态；后续回复仍会正常转发。");
+      this.stop("等待超时");
+    }, 10 * 60_000);
+    this.idleTimer.unref();
+  }
+
+  observe(event: ChatEvent) {
+    const p = event.payload;
+    if (p.role === "user" || p.is_thread === true) return;
+    if (event.event === "task.status" && p.agent_id && p.agent_id === p.root_agent_id
+      && ["interrupted", "errored", "not_found", "pending_user_confirmation"].includes(textValue(p.status))) {
+      this.stop(`Muse 任务状态：${p.status}`);
+    } else if (event.event === "agent.status" && p.activity_code === "needs_approval") {
+      this.stop("Muse 正在等待审批");
+    } else if (["delta.message_start", "delta.text_append", "delta.message_done"].includes(event.event)
+      || (event.event === "agent.status" && ["working", "responding", "compacting"].includes(textValue(p.activity_code)))
+      || (event.event === "task.status" && p.status === "waiting_for_subagents")) {
+      this.touch();
+    }
+  }
+}
+
 interface RenderedReply {
   text: string;
   options: string[];
@@ -337,6 +401,7 @@ async function run() {
   const replies = new SessionReplies();
   const presentations = new PresentationReplies();
   const widgets = new OptionWidgets();
+  const typing = new ReplyTyping();
   let active = false;
   let wechatId: string | undefined;   // 仅支持一个微信会话
   let bot!: ReturnType<typeof start>;
@@ -365,6 +430,7 @@ async function run() {
     }
   };
   const disconnect = () => {
+    typing.stop("Muse 连接中断或退出");
     widgets.reset();
     replies.resetStream();
     subscription?.close();
@@ -422,10 +488,12 @@ async function run() {
       if (c !== client || !subscription)
         return { text: "Muse 正在恢复连接或订阅，消息尚未发送，请稍后再试。" };
       active = true; // 回复可能先于发送确认到达。
+      const waiting = typing.begin();
       try {
         await c.sendMessage(message, { images, sessionId, signal: shutdown.signal });
-        return {}; // 回复由长驻订阅独立转发，不等待请求关联或整轮完成。
+        return { typingUntil: waiting.until }; // SDK 继续续期 typing，但不阻塞收消息。
       } catch (error) {
+        waiting.finish();
         if (shutdown.signal.aborted) return {};
         console.error("Muse 消息发送失败：", errorMessage(error));
         if (error instanceof MuseError && error.message.includes("too large"))
@@ -458,10 +526,14 @@ async function run() {
           }
           if (event.event === "service.notice" && event.payload.code === 1012)
             connectionLog("服务端正在更新重启；订阅中断后将自动恢复。");
+          typing.observe(event);
           widgets.observe(event);
           const text = presentations.take(event) ?? replies.take(event);
           if (!text || !active) continue;
           const isPresentation = event.event === "delta.presentation";
+          // 浏览器进度等未知卡片不是最终回复；正文或可交付的文件/链接才结束等待。
+          const finishTyping = !isPresentation || ["file", "external_link"].includes(textValue(event.payload.kind))
+            ? typing.capture() : undefined;
           const reply = isPresentation ? { text, options: [] } : widgets.render(text);
           // 独立链接卡片不覆盖正文中的选项，用户仍可回复数字选择。
           if (!isPresentation) widgets.clearSelection();
@@ -473,6 +545,8 @@ async function run() {
             if (!shutdown.signal.aborted && !isPresentation) widgets.activate(reply);
           } catch (error) {
             console.error("微信回复发送失败，请在 Muse 查看原回复：", errorMessage(error));
+          } finally {
+            finishTyping?.();
           }
         }
       } catch (error) {
