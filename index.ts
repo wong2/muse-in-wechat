@@ -8,7 +8,7 @@
  * 图片随文字发给 Muse，超过客户端限制时自动压缩；Muse 断线自动重连，不自动重发。
  */
 
-import { type ChatEvent, type ImageAttachment, MuseClient, MuseError, transcriptText } from "muse-client";
+import { type ChatEvent, type ImageAttachment, MuseClient, MuseError, MuseHttpError, transcriptText } from "muse-client";
 import { defaultCredentialsDirectory, loadCredentials, saveCredentials } from "muse-client/credentials";
 import { type Agent, isLoggedIn, login, start } from "weixin-agent-sdk";
 import { execFile } from "node:child_process";
@@ -387,10 +387,108 @@ class OptionWidgets {
   }
 }
 
+const connectionLog = (message: string) => console.log(`[${new Date().toISOString()}] [PID ${process.pid}] Muse ${message}`);
+
+interface MuseTarget {
+  id: string;
+  state: string;
+  api: URL;
+  headers: Headers;
+}
+
+// muse-client 0.4 丢弃了 vm_state。复用 SDK 刚刚成功的 /fetch_vms 请求，
+// 选取同一个默认 VM，唤醒时沿用刷新后的设备凭据，不使用 VM 的 WebSocket token。
+async function museTarget(response: Response, init?: RequestInit): Promise<MuseTarget | undefined> {
+  const url = new URL(response.url);
+  if (!response.ok || url.protocol !== "https:" || url.pathname !== "/fetch_vms") return;
+  const list = record(await response.clone().json())?.vm_list;
+  if (!Array.isArray(list)) return;
+  const vm = record(list.find((item) => record(item)?.default === true) ?? list[0]);
+  const id = textValue(vm?.vm_id);
+  if (!id) return;
+  return { id, state: textValue(vm?.vm_state), api: new URL("/vm/wake", url), headers: new Headers(init?.headers) };
+}
+
+function retryAfterSeconds(headers: Headers) {
+  const value = headers.get("retry-after")?.trim();
+  if (!value) return;
+  if (/^\d+$/.test(value)) return Number(value);
+  const at = Date.parse(value);
+  const date = Date.parse(headers.get("date") ?? "");
+  if (Number.isFinite(at)) return (at - (Number.isFinite(date) ? date : Date.now())) / 1000;
+}
+
+class MuseRecovery {
+  suspended = false;
+  waking = false;
+  private nextWake = 0;
+  private limitedWait = 0;
+
+  async connect() {
+    let target: MuseTarget | undefined;
+    const observeVM = async (...args: Parameters<typeof fetch>) => {
+      const response = await fetch(...args);
+      target = await museTarget(response, args[1]);
+      return response;
+    };
+    try {
+      const client = await MuseClient.connect({
+        credentials: await loadCredentials(),
+        onCredentials: (credentials) => saveCredentials(credentials),
+        onWarning: console.warn,
+        fetch: Object.assign(observeVM, { preconnect: fetch.preconnect }),
+      });
+      this.suspended = this.waking = false;
+      return client;
+    } catch (error) {
+      // Bun 内置 ws 不支持 unexpected-response，握手失败时只能依据实际 VM 状态判断。
+      const unreachable = error instanceof MuseHttpError && error.endpoint === "/v1/noise"
+        && [502, 503, 504].includes(error.status);
+      const handshakeFailed = error instanceof MuseError && error.message === "Muse WebSocket connection failed";
+      this.suspended = target?.state === "SUSPENDED" && (handshakeFailed || unreachable);
+      if (target && (this.suspended || unreachable)) void this.wake(target);
+      throw error;
+    }
+  }
+
+  // 参照官方 Linux Service._start_wake。唤醒与连接退避并行，唤醒被拒不代表配对已失效。
+  private async wake(target: MuseTarget) {
+    if (shutdown.signal.aborted || performance.now() < this.nextWake) return;
+    this.nextWake = performance.now() + 30_000;
+    this.waking = true;
+    try {
+      const response = await fetch(target.api, {
+        method: "POST", headers: target.headers, body: JSON.stringify({ vm_id: target.id }),
+        redirect: "error", signal: AbortSignal.any([shutdown.signal, AbortSignal.timeout(10_000)]),
+      });
+      void response.body?.cancel().catch(() => {});
+      if (!response.ok) this.waking = false;
+      const { status } = response;
+      const after = retryAfterSeconds(response.headers);
+      if (status === 429 || (status === 503 && after !== undefined)) {
+        if (after === undefined) this.limitedWait = Math.min((this.limitedWait || 30) * 2, 3600);
+        const wait = Math.min(Math.max(after ?? this.limitedWait, 30), 3600);
+        this.nextWake = performance.now() + wait * 1000;
+        connectionLog(`虚拟机唤醒受限（HTTP ${status}），至少 ${Math.ceil(wait)} 秒后才能再次请求唤醒。`);
+      } else if ([401, 403, 404].includes(status)) {
+        this.limitedWait = 0;
+        this.nextWake = performance.now() + 600_000;
+        connectionLog(`设备无法唤醒虚拟机（HTTP ${status}），请打开 Muse App。10 分钟内不再请求唤醒，仍会自动重连。`);
+      } else {
+        if (response.ok) this.limitedWait = 0;
+        connectionLog(`虚拟机唤醒请求返回 HTTP ${status}，将继续重连。`);
+      }
+    } catch {
+      this.waking = false;
+      if (!shutdown.signal.aborted) connectionLog("虚拟机唤醒请求失败，将继续重连。");
+    }
+  }
+}
+
 async function run() {
   let eventLog: string | undefined;
   if (process.env.MUSE_DEBUG === "1") {
-    const dir = join(import.meta.dir, "logs");
+    const dir = join(import.meta.dirname, "logs");
     await mkdir(dir, { recursive: true, mode: 0o700 });
     eventLog = join(dir, `muse-events-${Date.now()}-${process.pid}.jsonl`);
     await writeFile(eventLog, "", { flag: "wx", mode: 0o600 });
@@ -407,15 +505,14 @@ async function run() {
   let bot!: ReturnType<typeof start>;
   let retryAttempt = 0;
   let subscribedAt = 0;
-  const connectionLog = (message: string) => console.log(`[${new Date().toISOString()}] Muse ${message}`);
+  const recovery = new MuseRecovery();
+  let retryNow: (() => void) | undefined;
+  let attemptDone = Promise.withResolvers<void>();
+  let lastAttemptAt = -Infinity;
 
   const connect = async () => {
     // 每轮都重新获取 VM 和 bearer，连接生命周期参照官方 Linux Service.run。
-    const c = await MuseClient.connect({
-      credentials: await loadCredentials(),
-      onCredentials: (credentials) => saveCredentials(credentials),
-      onWarning: console.warn,
-    });
+    const c = await recovery.connect();
     // 建连期间也可能收到退出信号；先保存连接，以便关闭未完成的订阅。
     client = c;
     try {
@@ -445,18 +542,48 @@ async function run() {
           // 官方 service.py 的 Backoff：2、4、8、16、32、60 秒，封顶后持续重试。
           const waitMs = Math.min(2000 * 2 ** Math.min(retryAttempt - 1, 5), 60_000);
           connectionLog(`连接将在 ${waitMs / 1000} 秒后重试（第 ${retryAttempt} 次）。`);
-          await delay(waitMs, undefined, { signal: shutdown.signal });
+          await new Promise<void>((resolve) => {
+            const timer = setTimeout(resolve, waitMs);
+            retryNow = () => { clearTimeout(timer); resolve(); };
+          });
+          retryNow = undefined;
+          if (shutdown.signal.aborted) return;
         }
+        lastAttemptAt = performance.now();
         await connect();
         connectionLog("连接成功，已开始接收回复。");
         return;
       } catch (error) {
         if (shutdown.signal.aborted) return;
         retryAttempt++;
-        connectionLog(`连接失败：${errorMessage(error)}`);
+        const reason = recovery.suspended ? "虚拟机处于休眠状态（SUSPENDED），" : "";
+        connectionLog(`连接失败：${reason}${errorMessage(error)}`);
+      } finally {
+        attemptDone.resolve();
+        attemptDone = Promise.withResolvers<void>();
       }
     }
   };
+
+  // 仅提前结束退避。建连、凭据刷新和订阅始终由同一个 restore 循环串行执行。
+  const waitForConnection = async () => {
+    if (client && subscription) return;
+    // 微信 SDK 串行处理消息。最多等 8 秒，只在唤醒过程中多等几轮，超时不补发。
+    const timeout = delay(8_000, false, { ref: false });
+    do {
+      const retry = retryNow;
+      const timer = retry && setTimeout(() => {
+        connectionLog("收到微信消息，提前重试连接。");
+        retry();
+      }, Math.max(0, lastAttemptAt + 2_000 - performance.now()));
+      const completed = await Promise.race([attemptDone.promise.then(() => true), timeout]);
+      clearTimeout(timer);
+      if (!completed) return;
+    } while (recovery.suspended && recovery.waking && !shutdown.signal.aborted);
+  };
+  const unsent = () => ({ text: recovery.suspended
+    ? "Muse 正在休眠，这条消息尚未发送。请打开 Muse App 唤醒，等几秒再重发。"
+    : "Muse 正在恢复连接或订阅，消息尚未发送，请稍后重发。" });
 
   const agent: Agent = {
     async chat(request) {
@@ -470,8 +597,12 @@ async function run() {
       if (!media && text === "/help") return { text:
         "直接发送文字或图片即可和 Muse 对话，可附带说明；过大的图片会自动压缩。选项列表可回复数字选择，会发送对应选项文字。收到消息后，同步所选 Muse 会话中的全部新回复（包括其他客户端触发的回复）。重启会保留 Muse 的会话上下文。" };
       if (shutdown.signal.aborted) return {};
+      connectionLog("收到微信消息。");
+      active = true;
+      await waitForConnection();
+      if (shutdown.signal.aborted) return {};
       const c = client;
-      if (!c || !subscription) return { text: "Muse 正在恢复连接或订阅，消息尚未发送，请稍后再试。" };
+      if (!c || !subscription) return unsent();
       let message = text;
       let images: ImageAttachment[] | undefined;
       if (media) {
@@ -485,9 +616,7 @@ async function run() {
       }
       // 图片读取、转换期间可能发生断流；订阅恢复前不接受新的请求。
       if (shutdown.signal.aborted) return {};
-      if (c !== client || !subscription)
-        return { text: "Muse 正在恢复连接或订阅，消息尚未发送，请稍后再试。" };
-      active = true; // 回复可能先于发送确认到达。
+      if (c !== client || !subscription) return unsent();
       const waiting = typing.begin();
       try {
         await c.sendMessage(message, { images, sessionId, signal: shutdown.signal });
@@ -507,10 +636,13 @@ async function run() {
     },
   };
 
-  shutdown.signal.addEventListener("abort", () => disconnect(), { once: true });
-  await restore();
-  if (shutdown.signal.aborted) return;
+  shutdown.signal.addEventListener("abort", () => {
+    retryNow?.();
+    attemptDone.resolve();
+    disconnect();
+  }, { once: true });
   const watching = (async () => {
+    await restore();
     while (!shutdown.signal.aborted) {
       try {
         for await (const event of subscription!) {
@@ -542,6 +674,7 @@ async function run() {
               if (shutdown.signal.aborted) return;
               await bot.sendMessage(part);
             }
+            connectionLog("已向微信转发一条会话回复。");
             if (!shutdown.signal.aborted && !isPresentation) widgets.activate(reply);
           } catch (error) {
             console.error("微信回复发送失败，请在 Muse 查看原回复：", errorMessage(error));
