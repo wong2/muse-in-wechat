@@ -3,7 +3,7 @@
  *
  *   bun start   按需完成 Muse 配对与微信扫码绑定，然后启动；Ctrl+C 退出
  *
- * 复用同一 Muse 会话保留上下文；收到第一条微信消息后，
+ * 复用同一 Muse 会话保留上下文；默认收到第一条微信消息后，
  * 转发所选会话全部新的助手回复；选项按钮转为编号列表，回复数字发送对应选项；
  * 图片随文字发给 Muse，超过客户端限制时自动压缩；Muse 断线自动重连，不自动重发。
  */
@@ -500,7 +500,9 @@ async function run() {
   const presentations = new PresentationReplies();
   const widgets = new OptionWidgets();
   const typing = new ReplyTyping();
-  let active = false;
+  // 微信 SDK 会按账号恢复上次的会话凭据。仅在明确开启时尝试主动推送。
+  const forwardOnStart = process.env.MUSE_FORWARD_ON_START === "1";
+  let active = forwardOnStart;
   let wechatId: string | undefined;   // 仅支持一个微信会话
   let bot!: ReturnType<typeof start>;
   let retryAttempt = 0;
@@ -699,7 +701,9 @@ async function run() {
   watching.catch(() => {}); // 立即处理拒绝；退出时仍会等待订阅结束。
   try {
     bot = start(agent, { abortSignal: shutdown.signal, outputFormat: "markdown" });
-    console.log("已启动。请在微信 Clawbot 发送文字；Ctrl+C 退出。");
+    if (forwardOnStart)
+      console.log("已启用启动即转发，请核对上方微信账号。若未收到新回复，请在 Clawbot 发一条消息刷新会话。Ctrl+C 退出。");
+    else console.log("已启动。请在微信 Clawbot 发送文字；Ctrl+C 退出。");
     await bot.wait();
   } finally {
     shutdown.abort();
