@@ -5,7 +5,7 @@
     "": {
       "name": "muse-in-wechat",
       "dependencies": {
-        "muse-client": "0.4.0",
+        "muse-client": "0.5.0",
         "weixin-agent-sdk": "0.7.0",
       },
       "devDependencies": {
@@ -63,7 +63,7 @@
 
     "bun-types": ["bun-types@1.4.4", "", { "dependencies": { "@types/node": "*", "undici-types": "*" } }, "sha512-yjrJh5oGX7mMPKGd19YXyIjmEuj4G4zNC30bs7PM9Az7NQ3ndF3j6hbeRdvJTRQEhJ/FYQwW0a2moweEi2hMxQ=="],
 
-    "muse-client": ["muse-client@0.4.0", "", { "dependencies": { "ws": "^8.22.0" } }, "sha512-FZyZuX/B8+u0LEr8N2BsOkBrET9+FhVpb4nIesG/vQcfJ1+ZVor3/rFiX8WCh5ZwjSg8DEJNX2vwFBOlLk0wSA=="],
+    "muse-client": ["muse-client@0.5.0", "", { "dependencies": { "ws": "^8.22.0" } }, "sha512-04+lEJR8ShHrHxsHMhZhH/GGnv04qysPKmlCwLL8sPWR8K8iuv/dqYL5toa6V+p6Ngp70eUZXcvN3+KVC54zew=="],
 
     "qrcode-terminal": ["qrcode-terminal@0.12.0", "", { "bin": { "qrcode-terminal": "./bin/qrcode-terminal.js" } }, "sha512-EXtzRZmC+YGmGlDFbXKxQiMZNwCLEO6BANKXG4iCtSIM0yqc/pappSx3RIKr4r0uh5JsBckOXeKrB3Iz7mdQpQ=="],
 

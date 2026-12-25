@@ -8,11 +8,14 @@
  * 图片随文字发给 Muse，超过客户端限制时自动压缩；Muse 断线自动重连，不自动重发。
  */
 
-import { type ChatEvent, type ImageAttachment, MuseClient, MuseError, MuseHttpError, transcriptText } from "muse-client";
-import { defaultCredentialsDirectory, loadCredentials, saveCredentials } from "muse-client/credentials";
+import {
+  assistantMessageId, type ChatEvent, finalReplyText, type ImageAttachment,
+  type MuseAccount, MuseClient, MuseError, MuseHttpError, MuseProtocolError,
+} from "muse-client";
+import { defaultCredentialsDirectory, loadAccountOptions, loadCredentials } from "muse-client/credentials";
 import { type Agent, isLoggedIn, login, start } from "weixin-agent-sdk";
 import { execFile } from "node:child_process";
-import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -51,7 +54,7 @@ function optionNumber(input: string) {
   return /^\d+$/.test(input) ? Number(input) : undefined;
 }
 
-// muse-client 0.4 支持单张图片最大 2 MiB，整个 JSON 请求最大 4 MiB。
+// muse-client 支持单张图片最大 2 MiB，整个 JSON 请求最大 4 MiB。
 // 超限或格式不受支持时用 sips 转成 JPEG。
 const IMAGE_LIMIT = 2 * 1024 * 1024;
 function imageFile(data: Uint8Array): Pick<ImageAttachment, "mimeType" | "filename"> | undefined {
@@ -169,32 +172,40 @@ async function bindWechat() {
 // 会话订阅中的回复不一定带 parent_message_id，不能按请求关联过滤。
 class SessionReplies {
   private pending = new Map<string, string>();
-  private sent = new Set<string>();
+  private completed = new Map<string, "empty" | "sent">();
 
   resetStream() {
     this.pending.clear();
   }
 
-  take(event: ChatEvent): string | undefined {
+  take(event: ChatEvent): { id: string; text: string } | undefined {
     const p = event.payload;
-    const id = p.message_id ?? event.raw.message_id ?? p.id;
-    if (typeof id !== "string" || !id || this.sent.has(id) || p.role === "user") return;
+    const row = event.event === "message.assistant";
+    if (!row && event.event !== "delta.message_done" && event.event !== "delta.text_append") return;
+    if (p.role === "user" || (row && p.display_text_ready === false)) return;
     if (typeof p.event_name === "string" && p.event_name !== "message.assistant") return;
-    if (event.event === "delta.text_append" && typeof p.text === "string") {
-      this.pending.set(id, (this.pending.get(id) ?? "") + p.text);
+    const wireId = textValue(p.message_id) || textValue(event.raw.message_id) || textValue(p.id);
+    const id = assistantMessageId(wireId);
+    if (!id) return;
+    // 完成后只有就绪的消息行可以补全文本，迟到的流式事件不能恢复已清空的草稿。
+    const previous = this.completed.get(id);
+    if (previous && !row) return;
+    if (event.event === "delta.text_append") {
+      if (typeof p.text === "string") this.pending.set(id, (this.pending.get(id) ?? "") + p.text);
       return;
     }
-    if (event.event !== "delta.message_done" && event.event !== "message.assistant") return;
-    if (p.display_text_ready === false) return;
-    const text = (typeof p.display_text === "string" ? p.display_text : "")
-      || transcriptText(p.transcript, id)
-      || (typeof p.content === "string" ? p.content : "")
-      || this.pending.get(id) || "";
+    const final = finalReplyText(p, wireId);
+    if (previous === "sent") {
+      // 已发送的微信消息无法撤回，但可停用该回复的选项。
+      if (final !== undefined && !final.trim()) return { id, text: "" };
+      return;
+    }
+    const text = final ?? this.pending.get(id) ?? "";
     this.pending.delete(id);
-    if (!text.trim()) return;
-    this.sent.add(id);
-    if (this.sent.size > 2000) this.sent.delete(this.sent.values().next().value!);
-    return text;
+    const hasText = !!text.trim();
+    this.completed.set(id, hasText ? "sent" : "empty");
+    if (this.completed.size > 2000) this.completed.delete(this.completed.keys().next().value!);
+    if (hasText) return { id, text };
   }
 }
 
@@ -277,6 +288,49 @@ function museAppNotice(content: Record<string, unknown> | undefined, contentType
   return `【${kind ? `${kind} - ` : ""}此${contentType}请在 Muse App 中查看】`;
 }
 
+// 只保留最新快照里的待审批 ID 和有效期。重连会重放快照，已提醒的 ID 跨连接保留。
+class ApprovalReminders {
+  private pending = new Map<string, number>();
+  private notified = new Set<string>();
+
+  resetStream() {
+    this.pending.clear();
+  }
+
+  update(items: unknown) {
+    if (!Array.isArray(items)) return;
+    this.pending.clear();
+    for (const value of items) {
+      const item = record(value);
+      const id = textValue(item?.approval_id);
+      if (!item || !id || (item.status != null && item.status !== "pending")) continue;
+      const expires = item.request_expires_at_ms ?? item.expires_at_ms;
+      this.pending.set(id, typeof expires === "number" ? expires : Infinity);
+    }
+  }
+
+  async notify(bot: ReturnType<typeof start>) {
+    if (shutdown.signal.aborted) return;
+    const ids: string[] = [];
+    const now = Date.now();
+    for (const [id, expires] of this.pending) {
+      if (expires <= now || this.notified.has(id)) continue;
+      // 微信来信和订阅快照都可能触发提醒，发送前先占用 ID，失败后允许重试。
+      this.notified.add(id);
+      ids.push(id);
+    }
+    if (!ids.length) return;
+    try {
+      await bot.sendMessage("🔐 Muse 有待审批的操作，请打开 Muse App 查看并处理。");
+      while (this.notified.size > 2000) this.notified.delete(this.notified.values().next().value!);
+      connectionLog("已向微信发送审批提醒。");
+    } catch {
+      for (const id of ids) this.notified.delete(id);
+      connectionLog("微信审批提醒发送失败。");
+    }
+  }
+}
+
 function webUrl(value: unknown): string | undefined {
   const candidate = textValue(value);
   if (!/^https?:\/\//i.test(candidate) || /\s/.test(candidate)) return;
@@ -318,7 +372,7 @@ class PresentationReplies {
 // 按实际事件中的 kind=option / data.options 解析；不推测原生按钮提交协议。
 class OptionWidgets {
   private widgets = new Map<string, { kind: string; options?: string[] }>();
-  private selection: string[] = [];
+  private selection?: { id: string; options: string[] };
 
   observe(event: ChatEvent) {
     if (!Array.isArray(event.payload.widgets)) return;
@@ -359,20 +413,21 @@ class OptionWidgets {
   }
 
   // 完整发送到微信后才启用，避免用户选择尚未成功送达的选项。
-  activate(reply: RenderedReply) {
-    this.selection = [...reply.options];
+  activate(id: string, reply: RenderedReply) {
+    this.selection = { id, options: reply.options };
   }
 
-  clearSelection() {
-    this.selection = [];
+  clearSelection(id?: string) {
+    if (id === undefined || this.selection?.id === id) this.selection = undefined;
   }
 
   resolve(text: string): { text: string } | { error: string } {
     const input = text.trim();
-    const number = this.selection.length ? optionNumber(input) : undefined;
+    const options = this.selection?.options ?? [];
+    const number = options.length ? optionNumber(input) : undefined;
     if (number !== undefined) {
-      const choice = this.selection[number - 1];
-      if (choice === undefined) return { error: `请回复 1–${this.selection.length} 选择，或直接输入文字。` };
+      const choice = options[number - 1];
+      if (choice === undefined) return { error: `请回复 1–${options.length} 选择，或直接输入文字。` };
       this.clearSelection();
       return { text: choice };
     }
@@ -387,26 +442,51 @@ class OptionWidgets {
   }
 }
 
-const connectionLog = (message: string) => console.log(`[${new Date().toISOString()}] [PID ${process.pid}] Muse ${message}`);
+const logDirectory = join(import.meta.dirname, "logs");
+const historyFile = join(logDirectory, "muse-connections.log");
+let historyWrites = Promise.resolve();
+let historyDisabled = false;
+
+// 持久化的故障原因使用固定描述，避免原始异常泄露凭据或会话内容。
+function failureReason(error: unknown) {
+  if (error instanceof MuseHttpError) return `HTTP ${error.status}`;
+  if (error instanceof MuseProtocolError) return "协议异常";
+  if (error instanceof SyntaxError) return "JSON 解析失败";
+  if (error instanceof Error && error.name === "TimeoutError") return "请求超时";
+  if (error instanceof MuseError) {
+    if (error.message === "Muse WebSocket connection failed") return "WebSocket 连接失败";
+    if (error.message === "Muse connection closed") return "连接关闭";
+    if (error.message === "Muse heartbeat timed out") return "心跳超时";
+    if (error.message === "Muse token refresh pending or interrupted; retry later") return "等待令牌刷新";
+  }
+  return "其他异常";
+}
+
+function connectionLog(message: string, error?: unknown) {
+  const line = `[${new Date().toISOString()}] [PID ${process.pid}] Muse ${message}`;
+  const detail = error === undefined ? "" : `：${failureReason(error)}`;
+  console.log(line + (error instanceof MuseError ? `：${error.message}` : detail));
+  if (historyDisabled) return;
+  historyWrites = historyWrites.then(async () => {
+    await mkdir(logDirectory, { recursive: true, mode: 0o700 });
+    await appendFile(historyFile, line + detail + "\n", { mode: 0o600 });
+    if ((await stat(historyFile)).size >= 128 * 1024) await rename(historyFile, historyFile + ".1");
+  }).catch(() => {
+    historyDisabled = true;
+    console.warn("连接历史写入失败，本次运行仅在终端显示连接日志。");
+  });
+}
 
 interface MuseTarget {
   id: string;
-  state: string;
-  api: URL;
-  headers: Headers;
+  state?: string;
+  account: MuseAccount;
 }
 
-// muse-client 0.4 丢弃了 vm_state。复用 SDK 刚刚成功的 /fetch_vms 请求，
-// 选取同一个默认 VM，唤醒时沿用刷新后的设备凭据，不使用 VM 的 WebSocket token。
-async function museTarget(response: Response, init?: RequestInit): Promise<MuseTarget | undefined> {
-  const url = new URL(response.url);
-  if (!response.ok || url.protocol !== "https:" || url.pathname !== "/fetch_vms") return;
-  const list = record(await response.clone().json())?.vm_list;
-  if (!Array.isArray(list)) return;
-  const vm = record(list.find((item) => record(item)?.default === true) ?? list[0]);
-  const id = textValue(vm?.vm_id);
-  if (!id) return;
-  return { id, state: textValue(vm?.vm_state), api: new URL("/vm/wake", url), headers: new Headers(init?.headers) };
+interface WakeState {
+  nextWake: number;
+  limitedWait: number;
+  waking: boolean;
 }
 
 function retryAfterSeconds(headers: Headers) {
@@ -420,25 +500,26 @@ function retryAfterSeconds(headers: Headers) {
 
 class MuseRecovery {
   suspended = false;
-  waking = false;
-  private nextWake = 0;
-  private limitedWait = 0;
+  private readonly wakes = new Map<string, WakeState>();
+  private currentWake?: WakeState;
+
+  get waking() { return this.currentWake?.waking === true; }
 
   async connect() {
     let target: MuseTarget | undefined;
-    const observeVM = async (...args: Parameters<typeof fetch>) => {
-      const response = await fetch(...args);
-      target = await museTarget(response, args[1]);
-      return response;
-    };
     try {
       const client = await MuseClient.connect({
-        credentials: await loadCredentials(),
-        onCredentials: (credentials) => saveCredentials(credentials),
+        ...await loadAccountOptions(),
         onWarning: console.warn,
-        fetch: Object.assign(observeVM, { preconnect: fetch.preconnect }),
+        onVMSelected(vm, account) {
+          shutdown.signal.throwIfAborted();
+          target = { id: vm.id, state: vm.state, account };
+        },
       });
-      this.suspended = this.waking = false;
+      this.suspended = false;
+      this.currentWake = undefined;
+      const wake = this.wakes.get(client.vm.id);
+      if (wake) wake.waking = false;
       return client;
     } catch (error) {
       // Bun 内置 ws 不支持 unexpected-response，握手失败时只能依据实际 VM 状态判断。
@@ -446,6 +527,7 @@ class MuseRecovery {
         && [502, 503, 504].includes(error.status);
       const handshakeFailed = error instanceof MuseError && error.message === "Muse WebSocket connection failed";
       this.suspended = target?.state === "SUSPENDED" && (handshakeFailed || unreachable);
+      this.currentWake = undefined;
       if (target && (this.suspended || unreachable)) void this.wake(target);
       throw error;
     }
@@ -453,33 +535,40 @@ class MuseRecovery {
 
   // 参照官方 Linux Service._start_wake。唤醒与连接退避并行，唤醒被拒不代表配对已失效。
   private async wake(target: MuseTarget) {
-    if (shutdown.signal.aborted || performance.now() < this.nextWake) return;
-    this.nextWake = performance.now() + 30_000;
-    this.waking = true;
+    if (shutdown.signal.aborted) return;
+    // 配对偏好或默认 VM 发生变化时，不能沿用上一台 VM 的拒绝或限流时间。
+    const now = performance.now();
+    const state = this.wakes.get(target.id) ?? { nextWake: 0, limitedWait: 0, waking: false };
+    this.currentWake = state;
+    if (now < state.nextWake) return;
+    if (this.wakes.size >= 64) {
+      for (const [id, wake] of this.wakes) if (wake.nextWake <= now) this.wakes.delete(id);
+      if (this.wakes.size >= 64) return;
+    }
+    this.wakes.set(target.id, state);
+    state.nextWake = now + 30_000;
+    state.waking = true;
     try {
-      const response = await fetch(target.api, {
-        method: "POST", headers: target.headers, body: JSON.stringify({ vm_id: target.id }),
-        redirect: "error", signal: AbortSignal.any([shutdown.signal, AbortSignal.timeout(10_000)]),
-      });
-      void response.body?.cancel().catch(() => {});
-      if (!response.ok) this.waking = false;
+      const response = await target.account.wakeVM(target.id, shutdown.signal);
+      if (shutdown.signal.aborted) return;
+      if (!response.ok) state.waking = false;
       const { status } = response;
       const after = retryAfterSeconds(response.headers);
       if (status === 429 || (status === 503 && after !== undefined)) {
-        if (after === undefined) this.limitedWait = Math.min((this.limitedWait || 30) * 2, 3600);
-        const wait = Math.min(Math.max(after ?? this.limitedWait, 30), 3600);
-        this.nextWake = performance.now() + wait * 1000;
+        state.limitedWait = after === undefined ? Math.min((state.limitedWait || 30) * 2, 3600) : 0;
+        const wait = Math.min(Math.max(after ?? state.limitedWait, 30), 3600);
+        state.nextWake = performance.now() + wait * 1000;
         connectionLog(`虚拟机唤醒受限（HTTP ${status}），至少 ${Math.ceil(wait)} 秒后才能再次请求唤醒。`);
       } else if ([401, 403, 404].includes(status)) {
-        this.limitedWait = 0;
-        this.nextWake = performance.now() + 600_000;
+        state.limitedWait = 0;
+        state.nextWake = performance.now() + 600_000;
         connectionLog(`设备无法唤醒虚拟机（HTTP ${status}），请打开 Muse App。10 分钟内不再请求唤醒，仍会自动重连。`);
       } else {
-        if (response.ok) this.limitedWait = 0;
+        if (response.ok) state.limitedWait = 0;
         connectionLog(`虚拟机唤醒请求返回 HTTP ${status}，将继续重连。`);
       }
     } catch {
-      this.waking = false;
+      state.waking = false;
       if (!shutdown.signal.aborted) connectionLog("虚拟机唤醒请求失败，将继续重连。");
     }
   }
@@ -488,9 +577,8 @@ class MuseRecovery {
 async function run() {
   let eventLog: string | undefined;
   if (process.env.MUSE_DEBUG === "1") {
-    const dir = join(import.meta.dirname, "logs");
-    await mkdir(dir, { recursive: true, mode: 0o700 });
-    eventLog = join(dir, `muse-events-${Date.now()}-${process.pid}.jsonl`);
+    await mkdir(logDirectory, { recursive: true, mode: 0o700 });
+    eventLog = join(logDirectory, `muse-events-${Date.now()}-${process.pid}.jsonl`);
     await writeFile(eventLog, "", { flag: "wx", mode: 0o600 });
     console.log(`Muse 原始事件日志：${eventLog}`);
   }
@@ -498,17 +586,30 @@ async function run() {
   let subscription: Awaited<ReturnType<MuseClient["subscribe"]>> | undefined;
   const replies = new SessionReplies();
   const presentations = new PresentationReplies();
+  const approvals = new ApprovalReminders();
   const widgets = new OptionWidgets();
   const typing = new ReplyTyping();
   let active = false;
   let wechatId: string | undefined;   // 仅支持一个微信会话
   let bot!: ReturnType<typeof start>;
   let retryAttempt = 0;
+  let backoffMs = 0;
+  let authFloorMs = 0;
   let subscribedAt = 0;
   const recovery = new MuseRecovery();
   let retryNow: (() => void) | undefined;
   let attemptDone = Promise.withResolvers<void>();
-  let lastAttemptAt = -Infinity;
+  let earliestRetryAt = -Infinity;
+
+  const scheduleRetry = (error: unknown, healthy = false) => {
+    if (healthy) retryAttempt = backoffMs = authFloorMs = 0;
+    // 只有连接和订阅鉴权失败才提高下限，/vm/wake 的拒绝由 MuseRecovery 单独处理。
+    if (error instanceof MuseHttpError && [401, 403].includes(error.status)) authFloorMs = 15_000;
+    const closed = error === undefined || (error instanceof MuseError && error.message === "Muse connection closed");
+    backoffMs = healthy && closed ? 1000 : Math.min(Math.max(2000, backoffMs * 2), 60_000);
+    retryAttempt++;
+    earliestRetryAt = Math.max(earliestRetryAt, performance.now() + authFloorMs);
+  };
 
   const connect = async () => {
     // 每轮都重新获取 VM 和 bearer，连接生命周期参照官方 Linux Service.run。
@@ -530,6 +631,7 @@ async function run() {
     typing.stop("Muse 连接中断或退出");
     widgets.reset();
     replies.resetStream();
+    approvals.resetStream();
     subscription?.close();
     subscription = undefined;
     client?.close();
@@ -539,8 +641,7 @@ async function run() {
     while (!shutdown.signal.aborted) {
       try {
         if (retryAttempt > 0) {
-          // 官方 service.py 的 Backoff：2、4、8、16、32、60 秒，封顶后持续重试。
-          const waitMs = Math.min(2000 * 2 ** Math.min(retryAttempt - 1, 5), 60_000);
+          const waitMs = Math.max(backoffMs, authFloorMs);
           connectionLog(`连接将在 ${waitMs / 1000} 秒后重试（第 ${retryAttempt} 次）。`);
           await new Promise<void>((resolve) => {
             const timer = setTimeout(resolve, waitMs);
@@ -549,15 +650,14 @@ async function run() {
           retryNow = undefined;
           if (shutdown.signal.aborted) return;
         }
-        lastAttemptAt = performance.now();
+        earliestRetryAt = performance.now() + 2000;
         await connect();
         connectionLog("连接成功，已开始接收回复。");
         return;
       } catch (error) {
         if (shutdown.signal.aborted) return;
-        retryAttempt++;
-        const reason = recovery.suspended ? "虚拟机处于休眠状态（SUSPENDED），" : "";
-        connectionLog(`连接失败：${reason}${errorMessage(error)}`);
+        scheduleRetry(error);
+        connectionLog(recovery.suspended ? "连接失败，虚拟机处于休眠状态（SUSPENDED）" : "连接失败", error);
       } finally {
         attemptDone.resolve();
         attemptDone = Promise.withResolvers<void>();
@@ -573,17 +673,21 @@ async function run() {
     do {
       const retry = retryNow;
       const timer = retry && setTimeout(() => {
+        if (retry !== retryNow) return;
         connectionLog("收到微信消息，提前重试连接。");
         retry();
-      }, Math.max(0, lastAttemptAt + 2_000 - performance.now()));
+      }, Math.max(0, earliestRetryAt - performance.now()));
       const completed = await Promise.race([attemptDone.promise.then(() => true), timeout]);
       clearTimeout(timer);
       if (!completed) return;
     } while (recovery.suspended && recovery.waking && !shutdown.signal.aborted);
   };
-  const unsent = () => ({ text: recovery.suspended
-    ? "Muse 正在休眠，这条消息尚未发送。请打开 Muse App 唤醒，等几秒再重发。"
-    : "Muse 正在恢复连接或订阅，消息尚未发送，请稍后重发。" });
+  const unsent = () => {
+    connectionLog("订阅尚未恢复，本条微信消息未发送。");
+    return { text: recovery.suspended
+      ? "Muse 正在休眠，这条消息尚未发送。请打开 Muse App 唤醒，等几秒再重发。"
+      : "Muse 正在恢复连接或订阅，消息尚未发送，请稍后重发。" };
+  };
 
   const agent: Agent = {
     async chat(request) {
@@ -599,6 +703,8 @@ async function run() {
       if (shutdown.signal.aborted) return {};
       connectionLog("收到微信消息。");
       active = true;
+      // 启动后可能先收到审批快照，再收到第一条微信消息。
+      void approvals.notify(bot);
       await waitForConnection();
       if (shutdown.signal.aborted) return {};
       const c = client;
@@ -620,11 +726,12 @@ async function run() {
       const waiting = typing.begin();
       try {
         await c.sendMessage(message, { images, sessionId, signal: shutdown.signal });
+        connectionLog("Muse 已确认收到微信消息。");
         return { typingUntil: waiting.until }; // SDK 继续续期 typing，但不阻塞收消息。
       } catch (error) {
         waiting.finish();
         if (shutdown.signal.aborted) return {};
-        console.error("Muse 消息发送失败：", errorMessage(error));
+        connectionLog("消息发送失败", error);
         if (error instanceof MuseError && error.message.includes("too large"))
           return { text: "消息总大小超过 Muse 的限制，这次没有发出去。请缩短文字或换一张较小的图片。" };
         return { text: "未能确认 Muse 是否收到消息，请在 Muse 查看本次请求。为避免重复执行，没有自动重发。" };
@@ -644,6 +751,7 @@ async function run() {
   const watching = (async () => {
     await restore();
     while (!shutdown.signal.aborted) {
+      let failure: unknown;
       try {
         for await (const event of subscription!) {
           if (shutdown.signal.aborted) return;
@@ -658,41 +766,49 @@ async function run() {
           }
           if (event.event === "service.notice" && event.payload.code === 1012)
             connectionLog("服务端正在更新重启；订阅中断后将自动恢复。");
+          if (event.event === "approvals.snapshot") {
+            approvals.update(event.payload.pending_approvals);
+            if (active) await approvals.notify(bot);
+            continue;
+          }
           typing.observe(event);
           widgets.observe(event);
-          const text = presentations.take(event) ?? replies.take(event);
+          const message = replies.take(event);
+          if (message?.text === "") {
+            widgets.clearSelection(message.id);
+            continue;
+          }
+          const text = message?.text ?? presentations.take(event);
           if (!text || !active) continue;
-          const isPresentation = event.event === "delta.presentation";
           // 浏览器进度等未知卡片不是最终回复；正文或可交付的文件/链接才结束等待。
-          const finishTyping = !isPresentation || ["file", "external_link"].includes(textValue(event.payload.kind))
+          const finishTyping = message || ["file", "external_link"].includes(textValue(event.payload.kind))
             ? typing.capture() : undefined;
-          const reply = isPresentation ? { text, options: [] } : widgets.render(text);
+          const reply = message ? widgets.render(text) : { text, options: [] };
           // 独立链接卡片不覆盖正文中的选项，用户仍可回复数字选择。
-          if (!isPresentation) widgets.clearSelection();
+          if (message) widgets.clearSelection();
           try {
             for (const part of chunks(reply.text)) {
               if (shutdown.signal.aborted) return;
               await bot.sendMessage(part);
             }
             connectionLog("已向微信转发一条会话回复。");
-            if (!shutdown.signal.aborted && !isPresentation) widgets.activate(reply);
+            if (!shutdown.signal.aborted && message) widgets.activate(message.id, reply);
           } catch (error) {
-            console.error("微信回复发送失败，请在 Muse 查看原回复：", errorMessage(error));
+            connectionLog("微信回复发送失败，请在 Muse 查看原回复", error);
           } finally {
             finishTyping?.();
           }
         }
       } catch (error) {
         if (shutdown.signal.aborted) return;
-        connectionLog(`订阅中断：${errorMessage(error)}`);
+        failure = error;
       }
       if (shutdown.signal.aborted) return;
-      // 官方服务以控制连接为边界；本桥接以长驻订阅为可用性边界。
-      // 与其 HEALTHY_SESSION_S 一致，稳定至少 30 秒后才重置退避。
-      if (performance.now() - subscribedAt >= 30_000) retryAttempt = 0;
-      retryAttempt++;
+      // 以长驻订阅为可用性边界，短暂连上又断开时继续退避。
+      const elapsedMs = performance.now() - subscribedAt;
+      scheduleRetry(failure, elapsedMs >= 30_000);
       disconnect();
-      connectionLog("订阅已结束，正在重建连接；中断期间的回复可能需要在 Muse 查看。");
+      connectionLog(`订阅已结束（持续 ${Math.floor(elapsedMs / 1000)} 秒），正在重建连接`, failure);
       await restore();
     }
   })();
@@ -704,7 +820,8 @@ async function run() {
   } finally {
     shutdown.abort();
     disconnect();
-    await watching;
+    try { await watching; }
+    finally { await historyWrites; }
   }
 }
 

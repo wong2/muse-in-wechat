@@ -10,7 +10,7 @@
     "typescript": "^7.0.2"
   },
   "dependencies": {
-    "muse-client": "0.4.0",
+    "muse-client": "0.5.0",
     "weixin-agent-sdk": "0.7.0"
   },
   "scripts": {
